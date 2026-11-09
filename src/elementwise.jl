@@ -260,6 +260,28 @@ function initializeproblem!(problem::ElementwiseProblem{ValueType,N}) where {Val
     nothing
 end
 
+"""
+    bonddims_increased(history, min_iters) -> Bool
+
+`history` is one bond-dimension vector per completed sweep, oldest first.
+Return `true` when any bond in the last `min_iters` snapshots is strictly
+larger than that same bond in the snapshot `min_iters - 1` sweeps ago.
+A shorter history has not increased. Equal or smaller bonds do not count.
+"""
+function bonddims_increased(history::AbstractVector{<:AbstractVector{<:Integer}}, min_iters::Integer)
+    min_iters >= 1 || throw(ArgumentError("min_iters must be >= 1. Got $(min_iters)."))
+    iteration = length(history)
+    iteration < min_iters && return false
+    baseline = history[iteration - min_iters + 1]
+    for snapshot in @view history[(iteration - min_iters + 1):iteration]
+        length(snapshot) == length(baseline) || throw(ArgumentError(
+            "Bond-dimension snapshots must have the same length. Got $(length(snapshot)) and $(length(baseline)).",
+        ))
+        any(snapshot .> baseline) && return true
+    end
+    return false
+end
+
 @doc raw"""
     elementwise(
         op::Function,
@@ -281,7 +303,7 @@ result, ranks, errors = elementwise(*, [A, B])
 - `min_iters::Integer=2`: The minimum number of iterations to perform before checking for convergence.
 - `truncationparameters::TruncationParameters=TruncationParameters(typemax(Int), 1e-12, true)`: Parameters controlling the truncation of the tensor train during the optimization process.
 - `initial_guess::TensorTrain=randomtt(ValueType, TCI.sitedims(inputs[1]), min.([TCI.linkdims(X) for X in inputs]...))`: An initial guess for the resulting tensor train. If not provided, a random tensor train with appropriate dimensions will be generated.
-- `useglobalpivots::Bool=false`: If `true`, search for global residual pivots after each full local sweep and enrich the current solution with rank-1 delta tensor trains at the detected pivots. Disabled by default for backwards compatibility.
+- `useglobalpivots::Bool=true`: If `true`, search for global residual pivots after each full local sweep and enrich the current solution with rank-1 delta tensor trains at the detected pivots. Pass `false` for a local-only sweep.
 - `globalpivotfinder::Union{Nothing,TCI.AbstractGlobalPivotFinder}=nothing`: Optional TCI-compatible global pivot finder. If `nothing`, `TCI.DefaultGlobalPivotFinder` is constructed from `nsearchglobalpivot`, `maxnglobalpivot`, and `tolmarginglobalsearch`.
 - `nsearchglobalpivot::Int=5`: Number of random starting points for the default global pivot finder.
 - `maxnglobalpivot::Int=5`: Maximum number of global pivots enriched per sweep.
@@ -298,7 +320,7 @@ function elementwise(
     weighting::Union{Function, Nothing}=nothing,
     environment_mode::Bool=false,
     normalize_environment::Bool=false, # only relevant if environment_mode is true
-    useglobalpivots::Bool=false,
+    useglobalpivots::Bool=true,
     globalpivotfinder::Union{Nothing,TCI.AbstractGlobalPivotFinder}=nothing,
     nsearchglobalpivot::Int=5,
     maxnglobalpivot::Int=5,
@@ -325,6 +347,7 @@ function elementwise(
     initializeproblem!(problem)
 
     ranks = Int[]
+    bonddims = Vector{Int}[]
     errors = Float64[]
     next_forward = true
 
@@ -340,7 +363,7 @@ function elementwise(
             return false
         elseif useglobalpivots && nglobalpivots > 0
             return false
-        elseif any(last(ranks, min_iters) .> ranks[iteration-min_iters+1])
+        elseif bonddims_increased(bonddims, min_iters)
             return false
         else
             return true
@@ -396,7 +419,8 @@ function elementwise(
             end
         end
 
-        push!(ranks, TCI.rank(problem.solution))
+        push!(bonddims, copy(TCI.linkdims(problem.solution)))
+        push!(ranks, maximum(bonddims[end]))
         push!(errors, localerror)
 
         if convergencecriterion(iteration, nglobalpivots)

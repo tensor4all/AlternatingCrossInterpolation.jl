@@ -56,6 +56,7 @@ end
 
     for (environment_mode, normalize_environment, weighting) in cases
         @testset "environment_mode=$environment_mode normalize_environment=$normalize_environment weighting=$(!isnothing(weighting))" begin
+            # Local sweep: this test expects rank 1, not the global-pivot default.
             Ztt, ranks, errors = ACI.elementwise(
                 identity, [Z];
                 initial_guess=deepcopy(guess),
@@ -65,6 +66,7 @@ end
                 environment_mode=environment_mode,
                 normalize_environment=normalize_environment,
                 weighting=weighting,
+                useglobalpivots=false,
             )
 
             @test all(iszero, fulltensor(Ztt))
@@ -311,9 +313,11 @@ end
     # rank 4<7
     for e in -7:-1
         tol = 5*10.0^e
+        # Local sweep: the asserted rank is the truncated local bond dimension.
         MM = ACI.elementwise(
             .* , TCI.tensortrain.([Mt1, Mt2]);
             truncationparameters=ACI.TruncationParameters(100, tol, true),
+            useglobalpivots=false,
             )[1]
         @test TCI.rank(MM) == -e
     end
@@ -328,19 +332,23 @@ end
     Mt2 = deepcopy(Mt1)
 
     # rank 4<7
+    # Local sweep: the asserted rank is the truncated local bond dimension.
     MM = ACI.elementwise(
         .* , TCI.tensortrain.([Mt1, Mt2]);
         truncationparameters=ACI.TruncationParameters(100, 5.e-4, true),
+        useglobalpivots=false,
         )[1]
     @test TCI.rank(MM) == 4
 
 
     # full rank
     weight1(v) = 1/(d[v[1]] * d[v[2]])
+    # Local sweep: the asserted rank is the truncated local bond dimension.
     MM_weighted = ACI.elementwise(
         .* , TCI.tensortrain.([Mt1, Mt2]);
         truncationparameters=ACI.TruncationParameters(100, 5.e-1, true),
         weighting=weight1,
+        useglobalpivots=false,
         )[1]
     @test TCI.rank(MM_weighted) == 7
     # check correctness of tensors
@@ -351,10 +359,12 @@ end
 
     # discard largest entry
     weight2(v) = 1/(d[v[1]] * d[v[2]]) * (v[1]==7&&v[2]==7 ? 1.e-6 : 1.0)
+    # Local sweep: the asserted rank is the truncated local bond dimension.
     MM_weighted = ACI.elementwise(
         .* , TCI.tensortrain.([Mt1, Mt2]);
         truncationparameters=ACI.TruncationParameters(100, 5.e-4, true),
         weighting=weight2,
+        useglobalpivots=false,
         )[1]
     @test TCI.rank(MM_weighted) == 6
     fullM_weighted = fulltensor(MM_weighted)

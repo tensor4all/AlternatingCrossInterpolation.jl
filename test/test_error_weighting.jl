@@ -22,6 +22,7 @@ end
 
     trunc = ACI.TruncationParameters(1, 0.0, false)
 
+    # Local sweep: maxbonddim 1 must not be raised by global-pivot spikes.
     tt_unweighted, = ACI.elementwise(
         *, [F, F];
         initial_guess=deepcopy(guess),
@@ -29,9 +30,11 @@ end
         max_iters=4,
         min_iters=2,
         weighting=nothing,
+        useglobalpivots=false,
     )
 
     w(σ) = all(==(1), σ) ? 1.0 : 0.0
+    # Local sweep: maxbonddim 1 must not be raised by global-pivot spikes.
     tt_weighted, = ACI.elementwise(
         *, [F, F];
         initial_guess=deepcopy(guess),
@@ -39,6 +42,7 @@ end
         max_iters=4,
         min_iters=2,
         weighting=w,
+        useglobalpivots=false,
     )
 
     exact(σ) = F(σ)^2
