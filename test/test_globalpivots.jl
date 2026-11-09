@@ -73,6 +73,24 @@ end
         min_iters=2,
         useglobalpivots=true,
     )
+    # The default is global search, so omitting the keyword must reject this input too.
+    @test_throws ArgumentError ACI.elementwise(
+        identity,
+        [input];
+        max_iters=1,
+        min_iters=2,
+    )
+end
+
+@testset "bonddims_increased" begin
+    # The maximum stays 8 while two smaller bonds grow.
+    @test ACI.bonddims_increased([[3, 8, 2], [4, 8, 5]], 2)
+    @test !ACI.bonddims_increased([[3, 8, 2], [3, 8, 2]], 2)
+    @test !ACI.bonddims_increased([[4, 8, 5], [3, 7, 4]], 2)
+    # Growth before the window does not count.
+    @test !ACI.bonddims_increased([[1, 1], [4, 8], [4, 8]], 2)
+    @test ACI.bonddims_increased([[1, 1], [4, 8], [4, 9]], 3)
+    @test !ACI.bonddims_increased([[3, 8, 2]], 2)
 end
 
 @testset "default global pivot finder wrapper" begin
