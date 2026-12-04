@@ -371,3 +371,42 @@ end
     @test maximum(abs, fullM_weighted[1,1:end-1,1:end-1,1] .- fullM[1,1:end-1,1:end-1,1]) < 1e-10
     @test fullM_weighted[1,end,end,1] ≈ 0.0
 end
+@testset "elementwise: convergence criterion and return_info" begin
+    R = 8
+    sitedims = fill([2], R)
+    A = ACI.randomtt(Float64, sitedims, 2)
+    B = ACI.randomtt(Float64, sitedims, 3)
+    exact = fulltensor(A) .* fulltensor(B)
+    tolerance = 1e-10
+    kwargs = (; truncationparameters=ACI.TruncationParameters(typemax(Int), tolerance, true), useglobalpivots=false)
+
+    # Without return_info the return value keeps its three elements.
+    @test length(ACI.elementwise(*, [A, B]; kwargs...)) == 3
+
+    C, ranks, errors, info = ACI.elementwise(*, [A, B]; return_info=true, kwargs...)
+    @test info.converged
+    @test info.n_sweeps == length(ranks) == length(errors) == length(info.bonddims)
+    @test info.n_sweeps >= info.min_iters + 1 == 3
+    @test info.n_sweeps < 20
+    @test info.error_ok && info.globalpivots_ok && info.bonddims_ok
+    @test info.nglobalpivots == 0
+    @test info.tolerance == tolerance
+    @test info.abstol ≈ tolerance * info.maxsamplevalue
+    @test info.maxsamplevalue > 0
+    @test info.pivoterror == errors[end] <= info.abstol
+    @test info.bonddimreltol == 0.01
+    @test ranks == maximum.(info.bonddims)
+    @test ACI.bonddims_converged(info.bonddims, info.min_iters, info.bonddimreltol)
+    @test maximum(abs, fulltensor(C) .- exact) <= 1e-8 * maximum(abs, exact)
+
+    # Stopping at the sweep cap is reported as not converged; the bond-dimension
+    # window cannot be complete after a single sweep.
+    _, _, errors1, info1 = ACI.elementwise(*, [A, B]; return_info=true, max_iters=1, kwargs...)
+    @test length(errors1) == info1.n_sweeps == 1
+    @test !info1.converged
+    @test !info1.bonddims_ok
+
+    @test_throws ArgumentError ACI.elementwise(*, [A, B]; max_iters=0, kwargs...)
+    @test_throws ArgumentError ACI.elementwise(*, [A, B]; min_iters=0, kwargs...)
+    @test_throws ArgumentError ACI.elementwise(*, [A, B]; bonddimreltol=-0.1, kwargs...)
+end

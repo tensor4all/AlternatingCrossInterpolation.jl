@@ -82,15 +82,37 @@ end
     )
 end
 
-@testset "bonddims_increased" begin
-    # The maximum stays 8 while two smaller bonds grow.
-    @test ACI.bonddims_increased([[3, 8, 2], [4, 8, 5]], 2)
-    @test !ACI.bonddims_increased([[3, 8, 2], [3, 8, 2]], 2)
-    @test !ACI.bonddims_increased([[4, 8, 5], [3, 7, 4]], 2)
+@testset "bonddims_converged" begin
+    # Too short a history: the window of min_iters sweeps needs a baseline before it.
+    @test !ACI.bonddims_converged([[3, 8, 2]], 1, 0.01)
+    @test !ACI.bonddims_converged([[3, 8, 2], [3, 8, 2]], 2, 0.01)
+    @test ACI.bonddims_converged([[3, 8, 2], [3, 8, 2]], 1, 0.0)
+    @test ACI.bonddims_converged([[3, 8, 2], [3, 8, 2], [3, 8, 2]], 2, 0.0)
+
+    # Per-bond jitter within the sum tolerance is accepted (sum 100 -> 101, max unchanged)...
+    @test ACI.bonddims_converged([[50, 30, 20], [49, 31, 21]], 1, 0.01)
+    # ...but not beyond it (100 -> 102 > 1%).
+    @test !ACI.bonddims_converged([[50, 30, 20], [49, 31, 22]], 1, 0.01)
+    # A growing maximum blocks convergence even if the sum shrinks.
+    @test !ACI.bonddims_converged([[50, 30, 20], [51, 20, 20]], 1, 0.01)
+    # A pinned maximum does not hide growth of the other bonds (the old max-rank rule would).
+    @test !ACI.bonddims_converged([[8, 3, 2], [8, 6, 5]], 1, 0.01)
+    # Shrinking is fine.
+    @test ACI.bonddims_converged([[8, 6, 5], [7, 3, 2]], 1, 0.0)
+
+    # Every sweep in the window is compared with the baseline before the window, so slow
+    # cumulative growth is caught: 100 -> 100.9 -> 101.8 passes pairwise at 1%, but not vs. the baseline.
+    h = [[500, 300, 200], [500, 305, 204], [500, 310, 208]]
+    @test ACI.bonddims_converged(h[1:2], 1, 0.01)
+    @test ACI.bonddims_converged(h[2:3], 1, 0.01)
+    @test !ACI.bonddims_converged(h, 2, 0.01)
     # Growth before the window does not count.
-    @test !ACI.bonddims_increased([[1, 1], [4, 8], [4, 8]], 2)
-    @test ACI.bonddims_increased([[1, 1], [4, 8], [4, 9]], 3)
-    @test !ACI.bonddims_increased([[3, 8, 2]], 2)
+    @test ACI.bonddims_converged([[1, 1], [4, 8], [4, 8], [4, 8]], 2, 0.0)
+    @test !ACI.bonddims_converged([[1, 1], [4, 8], [4, 8], [4, 9]], 2, 0.0)
+
+    @test_throws ArgumentError ACI.bonddims_converged([[1], [1]], 0, 0.01)
+    @test_throws ArgumentError ACI.bonddims_converged([[1], [1]], 1, -0.01)
+    @test_throws ArgumentError ACI.bonddims_converged([[1, 2], [1]], 1, 0.01)
 end
 
 @testset "default global pivot finder wrapper" begin

@@ -261,25 +261,43 @@ function initializeproblem!(problem::ElementwiseProblem{ValueType,N}) where {Val
 end
 
 """
-    bonddims_increased(history, min_iters) -> Bool
+    bonddims_converged(history, min_iters, reltol) -> Bool
 
-`history` is one bond-dimension vector per completed sweep, oldest first.
-Return `true` when any bond in the last `min_iters` snapshots is strictly
-larger than that same bond in the snapshot `min_iters - 1` sweeps ago.
-A shorter history has not increased. Equal or smaller bonds do not count.
+`history` is one bond-dimension vector per completed sweep, oldest first. Return `true`
+when the bond dimensions stopped growing over the last `min_iters` sweeps. Each of these
+sweeps is compared with the baseline, which is the sweep just before the window
+(`history[end - min_iters]`). Every sweep in the window must satisfy both conditions:
+
+- the sum of all bond dimensions exceeds the baseline sum by at most `reltol` (relative);
+- the maximum bond dimension does not exceed the baseline maximum.
+
+A history shorter than `min_iters + 1` has not converged.
+
+Why the sum and not each bond: once the error has stagnated, individual bonds keep jittering
+by a few units from sweep to sweep (pivots near the truncation threshold enter and leave),
+so requiring no single bond to grow is only met by chance. The sum averages that jitter out
+while still catching real growth. The maximum alone is not enough either, since it can be
+pinned by a bond that is already at its full size (fixed by the local dimensions) while
+other bonds still grow.
 """
-function bonddims_increased(history::AbstractVector{<:AbstractVector{<:Integer}}, min_iters::Integer)
+function bonddims_converged(
+    history::AbstractVector{<:AbstractVector{<:Integer}}, min_iters::Integer, reltol::Real
+)
     min_iters >= 1 || throw(ArgumentError("min_iters must be >= 1. Got $(min_iters)."))
+    reltol >= 0 || throw(ArgumentError("reltol must be >= 0. Got $(reltol)."))
     iteration = length(history)
-    iteration < min_iters && return false
-    baseline = history[iteration - min_iters + 1]
+    iteration < min_iters + 1 && return false
+    baseline = history[iteration - min_iters]
+    baselinesum = sum(baseline; init=0)
+    baselinemax = maximum(baseline; init=0)
     for snapshot in @view history[(iteration - min_iters + 1):iteration]
         length(snapshot) == length(baseline) || throw(ArgumentError(
             "Bond-dimension snapshots must have the same length. Got $(length(snapshot)) and $(length(baseline)).",
         ))
-        any(snapshot .> baseline) && return true
+        sum(snapshot; init=0) > (1 + reltol) * baselinesum && return false
+        maximum(snapshot; init=0) > baselinemax && return false
     end
-    return false
+    return true
 end
 
 @doc raw"""
@@ -291,16 +309,26 @@ end
         initial_guess::TensorTrain=randomtt(ValueType, TCI.sitedims(inputs[1]), min.([TCI.linkdims(X) for X in inputs]...))
     ) where {ValueType,N}
     
-Compute the elementwise application of `op` to the input tensor trains in `inputs` using an alternating optimization procedure. The function returns a tuple containing the resulting tensor train, a vector of bond dimensions at each iteration, and a vector of pivot errors at each iteration. For example, to compute a Hadamard product of two tensor trains `A` and `B`, you could call:
+Compute the elementwise application of `op` to the input tensor trains in `inputs` using an alternating optimization procedure. The function returns a tuple containing the resulting tensor train, a vector of maximum bond dimensions at each iteration, and a vector of (absolute) pivot errors at each iteration. For example, to compute a Hadamard product of two tensor trains `A` and `B`, you could call:
 ```julia
 result, ranks, errors = elementwise(*, [A, B])
-``` 
+```
+
+# Convergence
+After each sweep, the iteration stops once all of the following hold:
+- the largest local pivot error of the sweep is at most `tolerance` (times the largest sampled value if `scaletolerance`);
+- no global pivots were added in this sweep (only relevant with `useglobalpivots`);
+- the bond dimensions stopped growing over the last `min_iters` sweeps, see [`bonddims_converged`](@ref): compared with the sweep before that window, the sum of bond dimensions grew by at most `bonddimreltol` and the maximum bond dimension did not grow.
+
+Hence at least `min_iters + 1` sweeps are performed unless `max_iters` is smaller.
 
 # Arguments
 - `op::Function`: The function to apply elementwise to the input tensor trains.
 - `inputs::Vector{<:TensorTrain{ValueType,N}}`: A vector of tensor trains to which the function will be applied. All tensor trains must have the same number of sites and the same local dimensions.
 - `max_iters::Integer=20`: The maximum number of iterations to perform.
-- `min_iters::Integer=2`: The minimum number of iterations to perform before checking for convergence.
+- `min_iters::Integer=2`: The number of most recent sweeps over which the bond dimensions must have stopped growing (see Convergence).
+- `bonddimreltol::Real=0.01`: Allowed relative growth of the sum of bond dimensions within the convergence window.
+- `return_info::Bool=false`: If `true`, return a fourth element, a `NamedTuple` describing the convergence status after the last sweep: `converged`, `n_sweeps`, `tolerance`, `maxsamplevalue`, `abstol` (the threshold the pivot error is compared with), `pivoterror`, `error_ok`, `nglobalpivots`, `globalpivots_ok`, `bonddims_ok`, `bonddims` (bond dimensions after each sweep), `min_iters`, and `bonddimreltol`.
 - `truncationparameters::TruncationParameters=TruncationParameters(typemax(Int), 1e-12, true)`: Parameters controlling the truncation of the tensor train during the optimization process.
 - `initial_guess::TensorTrain=randomtt(ValueType, TCI.sitedims(inputs[1]), min.([TCI.linkdims(X) for X in inputs]...))`: An initial guess for the resulting tensor train. If not provided, a random tensor train with appropriate dimensions will be generated.
 - `useglobalpivots::Bool=true`: If `true`, search for global residual pivots after each full local sweep and enrich the current solution with rank-1 delta tensor trains at the detected pivots. Pass `false` for a local-only sweep.
@@ -315,6 +343,8 @@ function elementwise(
     op::Function,
     inputs::Vector{<:TensorTrain{ValueType,N}};
     max_iters::Integer=20, min_iters::Integer=2,
+    bonddimreltol::Real=0.01,
+    return_info::Bool=false,
     truncationparameters::TruncationParameters=TruncationParameters(typemax(Int), 1e-12, true),
     initial_guess::TensorTrain=randomtt(ValueType, TCI.sitedims(inputs[1]), min.([TCI.linkdims(X) for X in inputs]...)),
     weighting::Union{Function, Nothing}=nothing,
@@ -326,6 +356,9 @@ function elementwise(
     maxnglobalpivot::Int=5,
     tolmarginglobalsearch::Float64=10.0,
 ) where {ValueType,N}
+    max_iters >= 1 || throw(ArgumentError("max_iters must be >= 1. Got $(max_iters)."))
+    min_iters >= 1 || throw(ArgumentError("min_iters must be >= 1. Got $(min_iters)."))
+    bonddimreltol >= 0 || throw(ArgumentError("bonddimreltol must be >= 0. Got $(bonddimreltol)."))
     if any(length.(inputs) .!= length(inputs[1]))
         throw(ArgumentError("All input tensor trains must have the same number of sites."))
     end
@@ -351,24 +384,33 @@ function elementwise(
     errors = Float64[]
     next_forward = true
 
-    function convergencecriterion(iteration, nglobalpivots::Int)
+    function convergencestatus(iteration, nglobalpivots::Int)
         tol = if truncationparameters.scaletolerance
             truncationparameters.tolerance * problem.maxsamplevalue
         else
             truncationparameters.tolerance
         end
-        if iteration < min_iters
-            return false
-        elseif errors[iteration] > tol
-            return false
-        elseif useglobalpivots && nglobalpivots > 0
-            return false
-        elseif bonddims_increased(bonddims, min_iters)
-            return false
-        else
-            return true
-        end
+        error_ok = errors[iteration] <= tol
+        globalpivots_ok = !(useglobalpivots && nglobalpivots > 0)
+        bonddims_ok = bonddims_converged(bonddims, min_iters, bonddimreltol)
+        return (;
+            converged=error_ok && globalpivots_ok && bonddims_ok,
+            n_sweeps=iteration,
+            tolerance=Float64(truncationparameters.tolerance),
+            maxsamplevalue=Float64(problem.maxsamplevalue),
+            abstol=Float64(tol),
+            pivoterror=errors[iteration],
+            error_ok,
+            nglobalpivots,
+            globalpivots_ok,
+            bonddims_ok,
+            bonddims,
+            min_iters=Int(min_iters),
+            bonddimreltol=Float64(bonddimreltol),
+        )
     end
+
+    lastnglobalpivots = 0
 
     for iteration in 1:max_iters
         forward = next_forward
@@ -423,9 +465,11 @@ function elementwise(
         push!(ranks, maximum(bonddims[end]))
         push!(errors, localerror)
 
-        if convergencecriterion(iteration, nglobalpivots)
-            break
-        end
+        lastnglobalpivots = nglobalpivots
+        convergencestatus(iteration, nglobalpivots).converged && break
+    end
+    if return_info
+        return problem.solution, ranks, errors, convergencestatus(length(errors), lastnglobalpivots)
     end
     return problem.solution, ranks, errors
 end
